@@ -1044,10 +1044,12 @@ router.get("/summary", adminAuth, async (req, res) => {
 
     // 2️⃣ Total Approved Hours
     const approvedRecords = await VolunteerHours.find({ status: "approved" });
-    const totalHours = approvedRecords.reduce(
+    const totalHoursRaw = approvedRecords.reduce(
       (sum, record) => sum + record.hours,
       0
     );
+
+    const totalHours = Number(totalHoursRaw.toFixed(2));
 
     // 3️⃣ Value of Service ($34.79 per hour)
     const valueOfService = (totalHours * 34.79).toFixed(2);
