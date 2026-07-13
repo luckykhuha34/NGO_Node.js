@@ -26,9 +26,9 @@ const storage = multer.diskStorage({
 
 const upload = multer({
   storage: storage,
-  limits: { fileSize: 10000000 }, // 10MB
+  limits: { fileSize: 3000000 }, // 3MB
   fileFilter: (req, file, cb) => {
-    const allowedTypes = /jpeg|jpg|png|pdf/;
+    const allowedTypes = /jpeg|jpg|png/;
     const extname = allowedTypes.test(
       path.extname(file.originalname).toLowerCase()
     );
@@ -37,7 +37,7 @@ const upload = multer({
     if (mimetype && extname) {
       return cb(null, true);
     } else {
-      cb(new Error("Only .png, .jpg, .jpeg and .pdf files are allowed!"));
+      cb(new Error("Only .png, .jpg, and .jpeg files are allowed!"));
     }
   },
 });
