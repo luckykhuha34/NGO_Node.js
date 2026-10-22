@@ -1,52 +1,90 @@
 const express = require("express");
 const path = require("path");
 const fs = require("fs");
-const multer = require("multer");
 const mongoose = require("mongoose");
 const archiver = require("archiver");
+const bcrypt = require("bcryptjs");
 
 const router = express.Router();
-const { auth } = require("../middleware/auth");
 const loggerFunction = require("../utils/loggerFunction");
 
-// Folder to store temp backups
-const BACKUP_DIR = path.join(__dirname, "../backups");
-if (!fs.existsSync(BACKUP_DIR)) fs.mkdirSync(BACKUP_DIR);
+// Uploads directory path
+const UPLOADS_DIR = path.join(__dirname, "../uploads");
+if (!fs.existsSync(UPLOADS_DIR)) fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 
-// Multer config for restore upload
-const upload = multer({
-  dest: BACKUP_DIR,
-  limits: { fileSize: 1024 * 1024 * 500 }, // 500 MB
-});
+// bcrypt hash of the backup security string (plaintext key is never stored in code)
+const BACKUP_SECURITY_KEY_HASH =
+  "$2y$10$zmHtJSdPu4GIbCkf2HbPG.T.32LtM7rkPz9RHBM9QCbbbtr.5iQsW";
 
-// Helper: ensure admin
-function ensureAdmin(req, res, next) {
-  if (!req.user || req.user.role !== "admin") {
-    return res.status(403).json({ message: "Admins only" });
+// Helper: security string validation (compares key against bcrypt hash)
+function validateSecurityString(providedKey) {
+  if (!providedKey || typeof providedKey !== "string") {
+    return false;
   }
-  next();
+
+  return bcrypt.compareSync(providedKey.trim(), BACKUP_SECURITY_KEY_HASH);
+}
+
+// Helper: extract the provided key from query/header
+function getProvidedKey(req) {
+  return (
+    req.query.secret ||
+    req.query.key ||
+    req.query.token ||
+    req.query.securityString ||
+    req.headers["x-backup-key"] ||
+    req.headers["x-security-key"]
+  );
 }
 
 /**
  * ============================
- * 1️⃣ EXPORT DATABASE (NODE.JS JSON BACKUP)
+ * EXPORT DATABASE (JSON BACKUP)
  * ============================
- * GET /dbbackup/export
+ * GET /api/dbbackup/export
+ *
+ * Query Parameter: ?secret=YOUR_SECURITY_STRING (or ?key=, ?token=)
+ * OR Header: x-backup-key / x-security-key
  */
 router.get("/export", async (req, res) => {
   const route = "GET /dbbackup/export";
   try {
-    loggerFunction("info", `${route} - Node export started`);
+    const providedKey = getProvidedKey(req);
+
+    if (!validateSecurityString(providedKey)) {
+      loggerFunction(
+        "warn",
+        `${route} - Unauthorized attempt: Invalid or missing security string from IP: ${req.ip || req.connection?.remoteAddress}`
+      );
+      return res.status(401).json({
+        success: false,
+        message: "Unauthorized: Invalid or missing security string",
+      });
+    }
+
+    loggerFunction("info", `${route} - DB export started`);
 
     const collections = await mongoose.connection.db.collections();
 
     res.setHeader("Content-Type", "application/zip");
     res.setHeader(
       "Content-Disposition",
-      `attachment; filename="node-backup-${Date.now()}.zip"`
+      `attachment; filename="db-backup-${Date.now()}.zip"`
     );
 
     const archive = archiver("zip", { zlib: { level: 9 } });
+
+    archive.on("error", (err) => {
+      loggerFunction("error", `${route} - Archiver error: ${err.message}`);
+      if (!res.headersSent) {
+        res.status(500).json({
+          success: false,
+          message: "DB export archiving failed",
+          error: err.message,
+        });
+      }
+    });
+
     archive.pipe(res);
 
     for (const collection of collections) {
@@ -61,179 +99,99 @@ router.get("/export", async (req, res) => {
         docs.push(doc);
       });
 
-      const jsonData = JSON.stringify(docs, null, 2);
-
-      archive.append(jsonData, { name: `${name}.json` });
+      archive.append(JSON.stringify(docs, null, 2), { name: `${name}.json` });
     }
 
     await archive.finalize();
 
-    loggerFunction("info", `${route} - Node export completed successfully`);
+    loggerFunction("info", `${route} - DB export completed successfully`);
   } catch (error) {
     loggerFunction("error", `${route} - Error: ${error.message}`);
-    res.status(500).json({
-      message: "Node export failed",
-      error: error.message,
-    });
+    if (!res.headersSent) {
+      res.status(500).json({
+        success: false,
+        message: "DB export failed",
+        error: error.message,
+      });
+    }
   }
 });
 
 /**
  * ============================
- * 2️⃣ RESTORE DATABASE (APPEND MODE)
+ * EXPORT UPLOADS FOLDER (ZIP BACKUP)
  * ============================
- * POST /dbbackup/restore
- * Form-data: file = backup.zip
+ * GET /api/dbbackup/uploads
  *
- * - Keeps existing records
- * - Inserts new records
- * - Skips duplicates by _id
+ * Query Parameter: ?secret=YOUR_SECURITY_STRING (or ?key=, ?token=)
+ * OR Header: x-backup-key / x-security-key
  */
-router.post("/restore", upload.single("file"), async (req, res) => {
-  const route = "POST /dbbackup/restore";
+router.get("/uploads", async (req, res) => {
+  const route = "GET /dbbackup/uploads";
   try {
-    loggerFunction("info", `${route} - Node restore started`);
+    const providedKey = getProvidedKey(req);
 
-    if (!req.file) {
-      return res.status(400).json({ message: "Backup zip file is required" });
+    if (!validateSecurityString(providedKey)) {
+      loggerFunction(
+        "warn",
+        `${route} - Unauthorized attempt: Invalid or missing security string from IP: ${req.ip || req.connection?.remoteAddress}`
+      );
+      return res.status(401).json({
+        success: false,
+        message: "Unauthorized: Invalid or missing security string",
+      });
     }
 
-    const zipPath = req.file.path;
-    const extractPath = zipPath + "_extracted";
+    loggerFunction("info", `${route} - Uploads backup export started`);
 
-    fs.mkdirSync(extractPath);
+    const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
+    const zipFileName = `uploads-backup-${timestamp}.zip`;
 
-    // Unzip uploaded backup
-    const unzipCommand = `unzip "${zipPath}" -d "${extractPath}"`;
+    res.setHeader("Content-Type", "application/zip");
+    res.setHeader(
+      "Content-Disposition",
+      `attachment; filename="${zipFileName}"`
+    );
 
-    require("child_process").exec(unzipCommand, async (unzipErr) => {
-      if (unzipErr) {
-        loggerFunction("error", `${route} - Unzip failed: ${unzipErr.message}`);
-        return res.status(500).json({
-          message: "Unzip failed",
-          error: unzipErr.message,
+    const archive = archiver("zip", { zlib: { level: 9 } });
+
+    archive.on("error", (err) => {
+      loggerFunction("error", `${route} - Archiver error: ${err.message}`);
+      if (!res.headersSent) {
+        res.status(500).json({
+          success: false,
+          message: "Uploads backup archiving failed",
+          error: err.message,
         });
       }
-
-      const files = fs.readdirSync(extractPath);
-
-      let totalInserted = 0;
-      let totalSkipped = 0;
-
-      for (const file of files) {
-        if (!file.endsWith(".json")) continue;
-
-        const collectionName = file.replace(".json", "");
-        const filePath = path.join(extractPath, file);
-
-        loggerFunction(
-          "info",
-          `${route} - Restoring collection: ${collectionName}`
-        );
-
-        const rawData = fs.readFileSync(filePath, "utf-8");
-        const documents = JSON.parse(rawData);
-
-        if (!Array.isArray(documents) || documents.length === 0) continue;
-
-        const collection = mongoose.connection.db.collection(collectionName);
-
-        try {
-          const result = await collection.insertMany(documents, {
-            ordered: false, // continue on duplicate errors
-          });
-
-          totalInserted += result.insertedCount || 0;
-        } catch (insertErr) {
-          // Duplicate key errors are expected
-          if (insertErr.writeErrors) {
-            totalSkipped += insertErr.writeErrors.length;
-            loggerFunction(
-              "warn",
-              `${route} - Some duplicates skipped in ${collectionName}`
-            );
-          } else {
-            loggerFunction(
-              "error",
-              `${route} - Insert failed for ${collectionName}: ${insertErr.message}`
-            );
-            return res.status(500).json({
-              message: `Restore failed for collection ${collectionName}`,
-              error: insertErr.message,
-            });
-          }
-        }
-      }
-
-      // Cleanup temp files
-      fs.rmSync(extractPath, { recursive: true, force: true });
-      fs.unlinkSync(zipPath);
-
-      loggerFunction("info", `${route} - Restore completed`);
-
-      res.json({
-        message: "Restore completed successfully",
-        inserted: totalInserted,
-        skippedDuplicates: totalSkipped,
-      });
     });
+
+    archive.on("warning", (err) => {
+      if (err.code === "ENOENT") {
+        loggerFunction("warn", `${route} - Archiver warning: ${err.message}`);
+      } else {
+        loggerFunction("error", `${route} - Archiver warning/error: ${err.message}`);
+      }
+    });
+
+    archive.pipe(res);
+
+    // Stream entire uploads directory preserving folder hierarchy
+    archive.directory(UPLOADS_DIR, "uploads");
+
+    await archive.finalize();
+
+    loggerFunction("info", `${route} - Uploads backup export completed successfully`);
   } catch (error) {
     loggerFunction("error", `${route} - Error: ${error.message}`);
-    res.status(500).json({
-      message: "Node restore failed",
-      error: error.message,
-    });
+    if (!res.headersSent) {
+      res.status(500).json({
+        success: false,
+        message: "Uploads backup export failed",
+        error: error.message,
+      });
+    }
   }
 });
-
-/**
- * ============================
- * 3️⃣ CLEAR ALL COLLECTIONS (SAFE DELETE)
- * ============================
- * DELETE /dbbackup/delete
- *
- * - Does NOT drop database
- * - Clears all documents from all collections
- */
-// router.delete("/delete", async (req, res) => {
-//   const route = "DELETE /dbbackup/delete";
-//   try {
-//     loggerFunction("warn", `${route} - CLEARING ALL COLLECTIONS INITIATED`);
-
-//     // Safety confirmation header (strongly recommended)
-//     // const confirm = req.headers["x-confirm-delete"];
-//     // if (confirm !== "YES") {
-//     //   return res.status(400).json({
-//     //     message: "Confirmation required. Send header X-CONFIRM-DELETE: YES",
-//     //   });
-//     // }
-
-//     const collections = await mongoose.connection.db.collections();
-
-//     let totalDeleted = 0;
-
-//     for (const collection of collections) {
-//       const name = collection.collectionName;
-//       const result = await collection.deleteMany({});
-//       totalDeleted += result.deletedCount || 0;
-
-//       loggerFunction(
-//         "warn",
-//         `${route} - Cleared ${result.deletedCount} documents from ${name}`
-//       );
-//     }
-
-//     res.json({
-//       message: "All collections cleared successfully",
-//       totalDeleted,
-//     });
-//   } catch (error) {
-//     loggerFunction("error", `${route} - Error: ${error.message}`);
-//     res.status(500).json({
-//       message: "Clear collections failed",
-//       error: error.message,
-//     });
-//   }
-// });
 
 module.exports = router;
