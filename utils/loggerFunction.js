@@ -4,43 +4,7 @@ const { combine, timestamp, printf } = format;
 require("winston-daily-rotate-file");
 
 const logConfig = require("./loggerConfig.json");
-// const Datetime = new Date().toLocaleDateString()
 const filepath = `${logConfig.filePathDirctory}/${logConfig.AppName}`;
-
-const loggerFunction = (level, message) => {
-  try {
-    // ALWAYS PRINT TO CONSOLE
-    console.log(`[${level.toUpperCase()}] ${message}`);
-    if (level === "info" && logConfig.infoDisable === false) {
-      const log1 = logger(`${level}`, level);
-      log1.info(message);
-      log1.close();
-      log1.end();
-    } else if (level === "error" && logConfig.errorDisable === false) {
-      const log2 = logger(`${level}`, level);
-      log2.error(message);
-      log2.close();
-      log2.end();
-    } else if (level === "debug" && logConfig.debugDisable === false) {
-      const log3 = logger(`${level}`, level);
-      log3.debug(message);
-      log3.close();
-      log3.end();
-    } else if (level === "warn" && logConfig.warnDisable === false) {
-      const log4 = logger(`${level}`, level);
-      log4.warn(message);
-      log4.close();
-      log4.end();
-    } else if (level === "admin" && logConfig.adminDisable === false) {
-      const log5 = logger(`${level}`, level);
-      log5.info(message);
-      log5.close();
-      log5.end();
-    }
-  } catch (error) {
-    console.log(`loggerFunction Error : {error.message}`);
-  }
-};
 
 const dailyRotateFileTransportinfo = (filename, level) =>
   new transports.DailyRotateFile({
@@ -52,10 +16,9 @@ const dailyRotateFileTransportinfo = (filename, level) =>
     json: true
   });
 
-const logger = function (filename, level) {
+const buildLogger = (filename, level) => {
   try {
     return createLogger({
-      // change level if in dev environment versus production
       level: logConfig.logLevel,
       silent: logConfig.logDisable,
       maxsize: logConfig.maxsize,
@@ -65,7 +28,6 @@ const logger = function (filename, level) {
           format: logConfig.logDateTimeFormat,
           tz: logConfig.timeZone
         }),
-        // for the log file
         printf(info => `${info.timestamp} : | ${info.level} | ${JSON.stringify(info.message)} |`)
       ),
 
@@ -73,6 +35,37 @@ const logger = function (filename, level) {
     });
   } catch (err) {
     console.log(`Logger Error : {err}`);
+  }
+};
+
+// Loggers are expensive to create (they open file streams), so build each
+// level's logger once and reuse it instead of creating/closing it per call.
+const loggers = {};
+
+const getLogger = (level) => {
+  if (!loggers[level]) {
+    loggers[level] = buildLogger(level, level);
+  }
+  return loggers[level];
+};
+
+const loggerFunction = (level, message) => {
+  try {
+    // ALWAYS PRINT TO CONSOLE
+    console.log(`[${level.toUpperCase()}] ${message}`);
+    if (level === "info" && logConfig.infoDisable === false) {
+      getLogger("info")?.info(message);
+    } else if (level === "error" && logConfig.errorDisable === false) {
+      getLogger("error")?.error(message);
+    } else if (level === "debug" && logConfig.debugDisable === false) {
+      getLogger("debug")?.debug(message);
+    } else if (level === "warn" && logConfig.warnDisable === false) {
+      getLogger("warn")?.warn(message);
+    } else if (level === "admin" && logConfig.adminDisable === false) {
+      getLogger("admin")?.info(message);
+    }
+  } catch (error) {
+    console.log(`loggerFunction Error : {error.message}`);
   }
 };
 
